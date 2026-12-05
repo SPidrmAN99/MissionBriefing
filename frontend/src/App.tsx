@@ -30,6 +30,7 @@ type ConversationData = { id: string; title: string; activeSourceId: string | nu
 type Progress = { state: string; stage: string; message: string; current: number; total: number; progress: number; conversationId?: string; sourceId?: string }
 type PositionedNode = GraphNode & { x: number; y: number; degree: number; color: string }
 type Theme = 'light' | 'dark' | 'system'
+type ModelOption = { id: string; name: string; capabilities: string[] }
 
 const markdownComponents: Components = {
   a: ({ href, children }) => {
@@ -152,6 +153,8 @@ function App() {
   const [linkMode, setLinkMode] = useState(false)
   const [file, setFile] = useState<File | null>(null)
   const [imageFiles, setImageFiles] = useState<File[]>([])
+  const [modelOptions, setModelOptions] = useState<ModelOption[]>([])
+  const [selectedModel, setSelectedModel] = useState(() => localStorage.getItem('missionbriefing-model') || '')
   const [busy, setBusy] = useState<'source' | 'chat' | 'image' | null>(null)
   const [progress, setProgress] = useState<Progress | null>(null)
   const [researchStatus, setResearchStatus] = useState<{ stage: string; message: string } | null>(null)
@@ -213,6 +216,14 @@ function App() {
     document.documentElement.dataset.theme = effectiveTheme
     localStorage.setItem('missionbriefing-theme', theme)
   }, [theme])
+
+  useEffect(() => {
+    api<{ default: string; models: ModelOption[] }>('/api/models').then(data => {
+      setModelOptions(data.models)
+      setSelectedModel(current => data.models.some(model => model.id === current) ? current : data.default)
+    }).catch(() => setModelOptions([]))
+  }, [])
+  useEffect(() => { if (selectedModel) localStorage.setItem('missionbriefing-model', selectedModel) }, [selectedModel])
 
   useEffect(() => {
     api<{ status: string }>('/api/health').then(() => setBackendOnline(true)).catch(() => setBackendOnline(false))
@@ -307,17 +318,19 @@ function App() {
     }
     const text = draft.trim()
     if (imageFiles.length) {
-      setError(''); setDraft(''); setBusy('image')
-      const localUrls = imageFiles.map(image => URL.createObjectURL(image))
+      const submittedImages = imageFiles
+      const localUrls = submittedImages.map(image => URL.createObjectURL(image))
+      setImageFiles([]); setError(''); setDraft(''); setBusy('image')
       try {
         const conversationId = await ensureConversation()
         const form = new FormData()
         form.append('query', text)
-        imageFiles.forEach(image => form.append('images', image))
-        if (workspace) {
-          const optimistic: Message = { id: `pending-${Date.now()}`, sourceId: activeSource?.id ?? null, role: 'user', content: text || 'Analyze these image(s).', citations: [], assets: [], attachments: imageFiles.map((image, index) => ({ filename: image.name, contentType: image.type, url: localUrls[index] })), createdAt: new Date().toISOString() }
-          setWorkspace(current => current ? { ...current, messages: [...current.messages, optimistic] } : current)
-        }
+        form.append('model', selectedModel)
+        submittedImages.forEach(image => form.append('images', image))
+        const optimistic: Message = { id: `pending-${Date.now()}`, sourceId: activeSource?.id ?? null, role: 'user', content: text || 'Analyze these image(s).', citations: [], assets: [], attachments: submittedImages.map((image, index) => ({ filename: image.name, contentType: image.type, url: localUrls[index] })), createdAt: new Date().toISOString() }
+        setWorkspace(current => current ? { ...current, messages: [...current.messages, optimistic] } : {
+          id: conversationId, title: 'New briefing', activeSourceId: null, sources: [], activeSource: null, messages: [optimistic],
+        })
         await api(`/api/conversations/${conversationId}/chat/images`, { method: 'POST', body: form })
         await refreshConversations()
         await loadConversation(conversationId)
@@ -346,7 +359,7 @@ function App() {
     const optimistic: Message = { id: `pending-${Date.now()}`, sourceId: activeSource?.id ?? null, role: 'user', content: text, citations: [], assets: [], createdAt: new Date().toISOString() }
     setWorkspace(current => current ? { ...current, messages: [...current.messages, optimistic] } : current)
     try {
-      await api(`/api/conversations/${conversationId}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: text }) })
+      await api(`/api/conversations/${conversationId}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: text, model: selectedModel }) })
       const refreshed = await loadConversation(conversationId)
       setSelectedNodeId(current => current ?? refreshed.activeSource?.nodes[0]?.id ?? null)
       await refreshConversations()
@@ -473,12 +486,12 @@ function App() {
         {busy === 'source' ? <ProcessingWorkspace progress={progress} sourceName={file?.name ?? draft.trim()} /> : workspace ? <>
           <div className="workspace-heading"><div><div className="workspace-kicker">ACTIVE BRIEFING</div><h1>{workspace.title}</h1></div><div className="heading-source">{activeSource ? <><Folder size={14} /><span>{activeSource.name}</span><span className="source-count-chip">{activeSource.counts.nodes} concepts</span></> : <><Sparkles size={14} /><span>Web research ready · add a source to build a graph</span></>}<button onClick={renameConversation} title="Rename briefing"><Settings2 size={14} /></button></div></div>
           <div className={`learning-panels ${chatCollapsed ? 'chat-is-collapsed' : ''} ${graphCollapsed ? 'graph-is-collapsed' : ''}`} style={{ gridTemplateColumns: chatCollapsed ? '42px 8px minmax(0,1fr)' : graphCollapsed ? 'minmax(0,1fr) 8px 42px' : `${chatWidth}% 8px minmax(0,1fr)` }}>
-            {chatCollapsed ? <button className="collapsed-panel-button" onClick={() => setChatCollapsed(false)} title="Open conversation panel"><PanelLeftOpen size={16} /><span>Chat</span></button> : <ConversationPanel messages={messages} source={activeSource} busy={busy === 'chat' || busy === 'image'} researchStatus={researchStatus} onCopy={deleteMessageCopy} onAsset={setSelectedAsset} onCitationError={setError} composer={<Composer draft={draft} setDraft={setDraft} linkMode={linkMode} setLinkMode={setLinkMode} file={file} setFile={setFile} imageFiles={imageFiles} setImages={setImageFiles} onAddImages={handleImages} onRemoveImage={removeImage} imageInputRef={imageInputRef} busy={busy !== null} onSubmit={sendMessage} fileInputRef={fileInputRef} error={error} onClearError={() => setError('')} /> } onCollapse={() => setChatCollapsed(true)} />}
+            {chatCollapsed ? <button className="collapsed-panel-button" onClick={() => setChatCollapsed(false)} title="Open conversation panel"><PanelLeftOpen size={16} /><span>Chat</span></button> : <ConversationPanel messages={messages} source={activeSource} busy={busy === 'chat' || busy === 'image'} researchStatus={researchStatus} onCopy={deleteMessageCopy} onAsset={setSelectedAsset} onCitationError={setError} composer={<Composer draft={draft} setDraft={setDraft} linkMode={linkMode} setLinkMode={setLinkMode} file={file} setFile={setFile} imageFiles={imageFiles} setImages={setImageFiles} onAddImages={handleImages} onRemoveImage={removeImage} imageInputRef={imageInputRef} busy={busy !== null} onSubmit={sendMessage} fileInputRef={fileInputRef} error={error} onClearError={() => setError('')} models={modelOptions} selectedModel={selectedModel} onModelChange={setSelectedModel} /> } onCollapse={() => setChatCollapsed(true)} />}
             <div className="panel-resizer" role="separator" aria-label="Resize chat and graph panels" onPointerDown={handleResizeStart} />
             {graphCollapsed ? <button className="collapsed-panel-button right-collapsed" onClick={() => setGraphCollapsed(false)} title="Open graph panel"><PanelRightOpen size={16} /><span>Graph</span></button> : <GraphPanel source={activeSource} nodes={positionedNodes} relations={graphRelations} visibleNodes={visibleNodes} visibleRelations={visibleRelations} nodeTypes={nodeTypes} selectedNode={selectedNode} selectedRelations={selectedNodeRelations} selectedNodeId={selectedNodeId} onSelectNode={setSelectedNodeId} search={graphSearch} setSearch={setGraphSearch} nodeType={nodeType} setNodeType={setNodeType} zoom={zoom} setZoom={setZoom} pan={pan} onPanStart={startPan} onPanMove={movePan} onPanEnd={endPan} onFit={() => { setZoom(1); setPan({ x: 0, y: 0 }) }} onCollapse={() => setGraphCollapsed(true)} onCitationError={setError} />}
           </div>
           <AssetStrip assets={assets} open={assetStripOpen} onToggle={() => setAssetStripOpen(value => !value)} onSelect={setSelectedAsset} source={activeSource} />
-        </> : <WelcomeWorkspace isInitial={isInitial} file={file} setFile={setFile} imageFiles={imageFiles} setImages={setImageFiles} onAddImages={handleImages} onRemoveImage={removeImage} imageInputRef={imageInputRef} draft={draft} setDraft={setDraft} linkMode={linkMode} setLinkMode={setLinkMode} busy={busy !== null} onSubmit={sendMessage} fileInputRef={fileInputRef} error={error} onClearError={() => setError('')} />}
+        </> : <WelcomeWorkspace isInitial={isInitial} file={file} setFile={setFile} imageFiles={imageFiles} setImages={setImageFiles} onAddImages={handleImages} onRemoveImage={removeImage} imageInputRef={imageInputRef} draft={draft} setDraft={setDraft} linkMode={linkMode} setLinkMode={setLinkMode} busy={busy !== null} onSubmit={sendMessage} fileInputRef={fileInputRef} error={error} onClearError={() => setError('')} models={modelOptions} selectedModel={selectedModel} onModelChange={setSelectedModel} />}
       </main>
     </div>
 
@@ -488,8 +501,8 @@ function App() {
   </div>
 }
 
-function Composer(props: { draft: string; setDraft: (value: string) => void; linkMode: boolean; setLinkMode: (value: boolean) => void; file: File | null; setFile: (value: File | null) => void; imageFiles: File[]; setImages: (files: File[]) => void; onAddImages: (files: File[]) => void; onRemoveImage: (index: number) => void; imageInputRef: React.RefObject<HTMLInputElement | null>; busy: boolean; onSubmit: (event: FormEvent) => void; fileInputRef: React.RefObject<HTMLInputElement | null>; error: string; onClearError: () => void }) {
-  const { draft, setDraft, linkMode, setLinkMode, file, setFile, imageFiles, setImages, onAddImages, onRemoveImage, imageInputRef, busy, onSubmit, fileInputRef, error, onClearError } = props
+function Composer(props: { draft: string; setDraft: (value: string) => void; linkMode: boolean; setLinkMode: (value: boolean) => void; file: File | null; setFile: (value: File | null) => void; imageFiles: File[]; setImages: (files: File[]) => void; onAddImages: (files: File[]) => void; onRemoveImage: (index: number) => void; imageInputRef: React.RefObject<HTMLInputElement | null>; busy: boolean; onSubmit: (event: FormEvent) => void; fileInputRef: React.RefObject<HTMLInputElement | null>; error: string; onClearError: () => void; models: ModelOption[]; selectedModel: string; onModelChange: (model: string) => void }) {
+  const { draft, setDraft, linkMode, setLinkMode, file, setFile, imageFiles, setImages, onAddImages, onRemoveImage, imageInputRef, busy, onSubmit, fileInputRef, error, onClearError, models, selectedModel, onModelChange } = props
   const articleMode = linkMode || /^https?:\/\//i.test(draft.trim())
   const imagePreviews = useMemo(() => imageFiles.map(image => ({ image, url: URL.createObjectURL(image) })), [imageFiles])
   useEffect(() => () => imagePreviews.forEach(preview => URL.revokeObjectURL(preview.url)), [imagePreviews])
@@ -516,12 +529,13 @@ function Composer(props: { draft: string; setDraft: (value: string) => void; lin
       <button type="button" className="composer-tool" onClick={() => fileInputRef.current?.click()} disabled={busy}><Paperclip size={15} /><span>Attach</span></button>
       <button type="button" className="composer-tool" onClick={() => imageInputRef.current?.click()} disabled={busy}><ImageIcon size={15} /><span>Images</span></button>
       <button type="button" className={`composer-tool ${linkMode ? 'chosen' : ''}`} onClick={() => { setLinkMode(!linkMode); setFile(null); setImages([]); onClearError() }} disabled={busy}><Link2 size={15} /><span>Web link</span></button>
+      {!!models.length && <label className="model-picker" title="Choose the model deployment for this conversation"><Sparkles size={14} /><span>Model</span><select aria-label="Model deployment" value={selectedModel} onChange={event => onModelChange(event.target.value)} disabled={busy}>{models.map(model => <option key={model.id} value={model.id}>{model.name}{model.capabilities.includes('vision') ? ' · Vision' : ''}</option>)}</select></label>}
     </div><button type="submit" className="composer-send" disabled={busy || (!draft.trim() && !file && !imageFiles.length)} aria-label={file || articleMode ? 'Process source' : imageFiles.length ? 'Analyze images' : 'Send message'}>{busy ? <LoaderCircle size={16} className="spinner" /> : <ArrowUp size={17} />}</button></div>
     <div className="composer-footnote">Documents · article URLs · paste, drop, or attach up to five images</div>
   </form>
 }
 
-function WelcomeWorkspace(props: { isInitial: boolean; file: File | null; setFile: (value: File | null) => void; imageFiles: File[]; setImages: (files: File[]) => void; onAddImages: (files: File[]) => void; onRemoveImage: (index: number) => void; imageInputRef: React.RefObject<HTMLInputElement | null>; draft: string; setDraft: (value: string) => void; linkMode: boolean; setLinkMode: (value: boolean) => void; busy: boolean; onSubmit: (event: FormEvent) => void; fileInputRef: React.RefObject<HTMLInputElement | null>; error: string; onClearError: () => void }) {
+function WelcomeWorkspace(props: { isInitial: boolean; file: File | null; setFile: (value: File | null) => void; imageFiles: File[]; setImages: (files: File[]) => void; onAddImages: (files: File[]) => void; onRemoveImage: (index: number) => void; imageInputRef: React.RefObject<HTMLInputElement | null>; draft: string; setDraft: (value: string) => void; linkMode: boolean; setLinkMode: (value: boolean) => void; busy: boolean; onSubmit: (event: FormEvent) => void; fileInputRef: React.RefObject<HTMLInputElement | null>; error: string; onClearError: () => void; models: ModelOption[]; selectedModel: string; onModelChange: (model: string) => void }) {
   return <section className="welcome-workspace"><div className="welcome-copy"><span className="welcome-emblem"><Sparkles size={20} /></span><div className="eyebrow">MISSIONBRIEFING</div><h1>{props.isInitial ? 'Start with what you want to learn.' : 'Add a source to this briefing.'}</h1><p>Bring your own material. We’ll map its ideas, show how they connect, and help you study the source.</p></div><Composer {...props} /><div className="welcome-support">Drop a file here or attach one · Your sources stay in your local workspace</div></section>
 }
 
