@@ -1,174 +1,624 @@
-import { useState } from 'react'
-import { Activity, ArrowRight, BookOpen, Brain, Check, ChevronDown, CircleHelp, Clock3, FileText, Image, Lightbulb, Menu, MessageCircle, Minus, Network, Paperclip, Plus, Send, Settings2, Sparkles, Target, Upload, X } from 'lucide-react'
-import './App.css'
-import './Home.css'
+import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent } from 'react'
+import {
+  ArrowUp, BookOpen, Check, ChevronDown, Copy, ExternalLink, FileSpreadsheet,
+  FileText, Filter, Folder, Image as ImageIcon, Link2, LoaderCircle, Maximize2,
+  MessageSquarePlus, Monitor, Moon, Paperclip, PanelLeftClose, PanelLeftOpen,
+  PanelRightClose, PanelRightOpen, Plus, Presentation, Search, Settings2, Sparkles, Sun,
+  Trash2, Upload, UserRound, X, ZoomIn, ZoomOut, Network,
+} from 'lucide-react'
+import ReactMarkdown, { type Components } from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeSanitize from 'rehype-sanitize'
+import rehypeHighlight from 'rehype-highlight'
+import rehypeKatex from 'rehype-katex'
+import 'highlight.js/styles/github.css'
+import 'katex/dist/katex.min.css'
+import './mission.css'
 
-const concepts = [
-  { id: 'water', label: 'Water cycle', x: 50, y: 43, kind: 'main', score: 'Strong' },
-  { id: 'evap', label: 'Evaporation', x: 20, y: 22, kind: '', score: 'Strong' },
-  { id: 'cond', label: 'Condensation', x: 80, y: 22, kind: '', score: 'Needs work' },
-  { id: 'precip', label: 'Precipitation', x: 80, y: 70, kind: 'weak', score: 'Review' },
-  { id: 'collection', label: 'Collection', x: 20, y: 70, kind: '', score: 'Strong' },
-  { id: 'heat', label: 'Solar energy', x: 50, y: 9, kind: 'support', score: 'Strong' },
-]
+type Conversation = { id: string; title: string; activeSourceId: string | null; sourceCount: number; lastMessage: string | null; createdAt: string; updatedAt: string }
+type Location = { kind?: string; label?: string; page?: number; slide?: number; sheet?: string; heading?: string; paragraph?: number }
+type GraphNode = { id: string; name: string; type?: string; description?: string; evidence?: string[] | string; source_locations?: Location[] }
+type GraphRelation = { source: string; target: string; type?: string; evidence?: string[] | string; source_locations?: Location[] }
+type Asset = { filename: string; path?: string; url: string; source_location?: Location; source_reference?: string; alt_text?: string }
+type Citation = { nodeId: string; nodeName: string; sourceId?: string; location: Location; evidence?: string }
+type Attachment = { filename: string; storedName?: string; contentType: string; url: string }
+type WebSource = { id: string; title: string; url: string; snippet?: string; publisher?: string; published?: string | null }
+type Message = { id: string; sourceId: string | null; role: 'user' | 'assistant'; content: string; citations: Citation[]; assets: Asset[]; attachments?: Attachment[]; webSources?: WebSource[]; activities?: string[]; analysisSummary?: string | null; createdAt: string }
+type Source = { id: string; name: string; source: string; format: string; metadata: Record<string, unknown>; diagnostics: Record<string, unknown>; nodes: GraphNode[]; relations: GraphRelation[]; images: Asset[]; counts: { nodes: number; relations: number; images: number }; createdAt: string }
+type ConversationData = { id: string; title: string; activeSourceId: string | null; sources: Source[]; activeSource: Source | null; messages: Message[] }
+type Progress = { state: string; stage: string; message: string; current: number; total: number; progress: number; conversationId?: string; sourceId?: string }
+type PositionedNode = GraphNode & { x: number; y: number; degree: number; color: string }
+type Theme = 'light' | 'dark' | 'system'
+
+const markdownComponents: Components = {
+  a: ({ href, children }) => {
+    if (!href) return <>{children}</>
+    try {
+      const url = new URL(href, window.location.href)
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return <>{children}</>
+      const external = url.origin !== window.location.origin
+      return <a href={url.href} target={external ? '_blank' : undefined} rel={external ? 'noopener noreferrer nofollow' : undefined}>{children}</a>
+    } catch { return <>{children}</> }
+  },
+  table: ({ children }) => <div className="markdown-table-scroll"><table>{children}</table></div>,
+  pre: ({ children }) => {
+    const code = React.Children.toArray(children).find(React.isValidElement) as React.ReactElement<{ children?: React.ReactNode; className?: string }> | undefined
+    const text = code ? React.Children.toArray(code.props.children).map(child => typeof child === 'string' ? child : '').join('') : ''
+    const language = code?.props.className?.match(/language-([\w-]+)/)?.[1] || 'Code'
+    return <div className="markdown-code-block"><div className="markdown-code-toolbar"><span>{language}</span><button type="button" onClick={() => void navigator.clipboard.writeText(text)} aria-label="Copy code"><Copy size={12} />Copy</button></div><pre>{children}</pre></div>
+  },
+}
+
+function MarkdownContent({ content }: { content: string }) {
+  return <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeSanitize, rehypeKatex, rehypeHighlight]} components={markdownComponents}>{content}</ReactMarkdown></div>
+}
+
+const nodeColors = ['#61a58b', '#688fc4', '#ad85c7', '#ca945c', '#5c9ba6', '#c67f84', '#8a9f62', '#b77fa6']
+const acceptedTypes = '.pdf,.docx,.pptx,.xlsx,.md,.txt,.rst,.log,.html,.htm'
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init)
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(data.detail || `Request failed (${response.status})`)
+  return data as T
+}
+
+function formatLocation(location?: Location) {
+  if (!location) return 'Source'
+  if (location.page) return `Page ${location.page}`
+  if (location.slide) return `Slide ${location.slide}`
+  if (location.sheet) return `Worksheet · ${location.sheet}`
+  if (location.heading) return `Heading · ${location.heading}`
+  if (location.label) return location.label
+  if (location.paragraph) return `Paragraph ${location.paragraph}`
+  return location.kind ?? 'Source'
+}
+
+function shortTime(value: string) {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(date)
+}
+
+function formatSize(size: number) {
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function layoutGraph(nodes: GraphNode[], relations: GraphRelation[]): PositionedNode[] {
+  if (!nodes.length) return []
+  const degree = new Map<string, number>()
+  relations.forEach(edge => {
+    degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1)
+    degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1)
+  })
+  const points = nodes.map((node, index) => {
+    const angle = index * Math.PI * (3 - Math.sqrt(5))
+    const radius = 65 + Math.sqrt(index + 1) * Math.min(38, 390 / Math.sqrt(nodes.length))
+    return { node, x: 600 + Math.cos(angle) * radius, y: 425 + Math.sin(angle) * radius, vx: 0, vy: 0 }
+  })
+  const index = new Map(points.map((point, i) => [point.node.id, i]))
+  const edges = relations.flatMap(edge => {
+    const a = index.get(edge.source), b = index.get(edge.target)
+    return a === undefined || b === undefined ? [] : [[a, b] as const]
+  })
+
+  for (let iteration = 0; iteration < 44; iteration += 1) {
+    const fx = new Float64Array(points.length), fy = new Float64Array(points.length)
+    for (let a = 0; a < points.length; a += 1) {
+      const first = points[a]
+      for (let b = a + 1; b < points.length; b += 1) {
+        const second = points[b]
+        const dx = second.x - first.x, dy = second.y - first.y
+        const d2 = Math.max(180, dx * dx + dy * dy), distance = Math.sqrt(d2)
+        const push = Math.min(1.8, 16000 / d2)
+        const px = dx / distance * push, py = dy / distance * push
+        fx[a] -= px; fy[a] -= py; fx[b] += px; fy[b] += py
+      }
+      fx[a] += (600 - first.x) * 0.00042
+      fy[a] += (425 - first.y) * 0.00042
+    }
+    edges.forEach(([a, b]) => {
+      const dx = points[b].x - points[a].x, dy = points[b].y - points[a].y
+      const distance = Math.max(1, Math.hypot(dx, dy)), pull = (distance - 118) * 0.0011
+      fx[a] += dx / distance * pull; fy[a] += dy / distance * pull
+      fx[b] -= dx / distance * pull; fy[b] -= dy / distance * pull
+    })
+    points.forEach((point, i) => {
+      point.vx = (point.vx + fx[i]) * 0.76
+      point.vy = (point.vy + fy[i]) * 0.76
+      point.x = Math.max(35, Math.min(1165, point.x + point.vx))
+      point.y = Math.max(35, Math.min(815, point.y + point.vy))
+    })
+  }
+
+  return points.map(({ node, x, y }) => {
+    let hash = 0
+    for (const char of (node.type || 'concept').toLowerCase()) hash = (hash * 31 + char.charCodeAt(0)) | 0
+    return { ...node, x, y, degree: degree.get(node.id) ?? 0, color: nodeColors[Math.abs(hash) % nodeColors.length] }
+  })
+}
 
 function App() {
-  const [started, setStarted] = useState(false)
-  const [activeConcept, setActiveConcept] = useState('water')
-  const [message, setMessage] = useState('')
-  const [sent, setSent] = useState(false)
-  const [lastMessage, setLastMessage] = useState('')
-  const [selectedAnswer, setSelectedAnswer] = useState<number | null>(null)
-  const [showUpload, setShowUpload] = useState(false)
-  const [theme, setTheme] = useState('sage')
-  const [chatOpen, setChatOpen] = useState(true)
-  const [panels, setPanels] = useState({ graph: true, practice: true, visual: true })
-  const [collapsed, setCollapsed] = useState({ graph: false, practice: false, visual: false })
-  const [chatWidth, setChatWidth] = useState(42)
-  const [graphHeight, setGraphHeight] = useState(48)
-  const [practiceHeight, setPracticeHeight] = useState(32)
-  const [visualHeight, setVisualHeight] = useState(20)
-  const [course, setCourse] = useState('Earth science')
-  const [courseMenu, setCourseMenu] = useState(false)
-  const [graphExpanded, setGraphExpanded] = useState(false)
-  const [toast, setToast] = useState('')
+  const [conversations, setConversations] = useState<Conversation[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [workspace, setWorkspace] = useState<ConversationData | null>(null)
+  const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('missionbriefing-theme') as Theme) || 'system')
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [historySearch, setHistorySearch] = useState('')
+  const [draft, setDraft] = useState('')
+  const [linkMode, setLinkMode] = useState(false)
+  const [file, setFile] = useState<File | null>(null)
+  const [imageFiles, setImageFiles] = useState<File[]>([])
+  const [busy, setBusy] = useState<'source' | 'chat' | 'image' | null>(null)
+  const [progress, setProgress] = useState<Progress | null>(null)
+  const [researchStatus, setResearchStatus] = useState<{ stage: string; message: string } | null>(null)
+  const [error, setError] = useState('')
+  const [backendOnline, setBackendOnline] = useState(false)
+  const [chatWidth, setChatWidth] = useState(52)
+  const [chatCollapsed, setChatCollapsed] = useState(false)
+  const [graphCollapsed, setGraphCollapsed] = useState(false)
+  const [assetStripOpen, setAssetStripOpen] = useState(true)
+  const [selectedAsset, setSelectedAsset] = useState<Asset | null>(null)
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
+  const [graphSearch, setGraphSearch] = useState('')
+  const [nodeType, setNodeType] = useState('all')
+  const [zoom, setZoom] = useState(1)
+  const [pan, setPan] = useState({ x: 0, y: 0 })
+  const [dragOver, setDragOver] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
+  const pointerRef = useRef<{ id: number; x: number; y: number; panX: number; panY: number } | null>(null)
+  const resizeRef = useRef<{ x: number; width: number } | null>(null)
+  const threadRef = useRef<HTMLDivElement>(null)
 
-  const sendMessage = () => {
-    if (!message.trim()) return
-    setSent(true)
-    setLastMessage(message.trim())
-    setStarted(true)
-    setMessage('')
-  }
+  const activeSource = workspace?.activeSource ?? null
+  const messages = workspace?.messages ?? []
+  const graphNodes = activeSource?.nodes ?? []
+  const graphRelations = activeSource?.relations ?? []
+  const assets = activeSource?.images ?? []
+  const positionedNodes = useMemo(() => layoutGraph(graphNodes, graphRelations), [graphNodes, graphRelations])
+  const nodeTypes = useMemo(() => [...new Set(graphNodes.map(node => node.type || 'Concept'))].sort(), [graphNodes])
+  const visibleNodes = useMemo(() => positionedNodes.filter(node =>
+    (nodeType === 'all' || (node.type || 'Concept') === nodeType) &&
+    (!graphSearch.trim() || node.name.toLowerCase().includes(graphSearch.trim().toLowerCase()) || (node.description || '').toLowerCase().includes(graphSearch.trim().toLowerCase()))
+  ), [positionedNodes, nodeType, graphSearch])
+  const visibleIds = useMemo(() => new Set(visibleNodes.map(node => node.id)), [visibleNodes])
+  const visibleRelations = useMemo(() => graphRelations.filter(edge => visibleIds.has(edge.source) && visibleIds.has(edge.target)), [graphRelations, visibleIds])
+  const selectedNode = positionedNodes.find(node => node.id === selectedNodeId) ?? positionedNodes[0]
+  const selectedNodeRelations = selectedNode ? graphRelations.filter(edge => edge.source === selectedNode.id || edge.target === selectedNode.id) : []
+  const filteredConversations = conversations.filter(item => `${item.title} ${item.lastMessage || ''}`.toLowerCase().includes(historySearch.toLowerCase()))
 
-  const togglePanel = (name: 'graph' | 'practice' | 'visual') => setPanels(current => ({ ...current, [name]: !current[name] }))
-  const toggleCollapse = (name: 'graph' | 'practice' | 'visual') => setCollapsed(current => ({ ...current, [name]: !current[name] }))
-  const announce = (text: string) => { setToast(text); window.setTimeout(() => setToast(''), 2400) }
-  const resizeStart = (event: React.PointerEvent<HTMLDivElement>) => {
-    event.currentTarget.setPointerCapture(event.pointerId)
-    const startX = event.clientX
-    const startingWidth = chatWidth
-    const move = (moveEvent: PointerEvent) => {
-      const available = window.innerWidth - 100
-      setChatWidth(Math.max(30, Math.min(65, startingWidth + ((moveEvent.clientX - startX) / available) * 100)))
+  const refreshConversations = useCallback(async () => {
+    const list = await api<Conversation[]>('/api/conversations')
+    setConversations(list)
+    return list
+  }, [])
+
+  const loadConversation = useCallback(async (id: string) => {
+    const data = await api<ConversationData>(`/api/conversations/${id}`)
+    setActiveId(id)
+    setWorkspace(data)
+    setSelectedNodeId(data.activeSource?.nodes?.[0]?.id ?? null)
+    setZoom(1); setPan({ x: 0, y: 0 })
+    return data
+  }, [])
+
+  useEffect(() => {
+    const effectiveTheme = theme === 'system'
+      ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+      : theme
+    document.documentElement.dataset.theme = effectiveTheme
+    localStorage.setItem('missionbriefing-theme', theme)
+  }, [theme])
+
+  useEffect(() => {
+    api<{ status: string }>('/api/health').then(() => setBackendOnline(true)).catch(() => setBackendOnline(false))
+    refreshConversations().then(list => {
+      if (list.length) void loadConversation(list[0].id).catch(() => undefined)
+    }).catch(() => setBackendOnline(false))
+  }, [refreshConversations, loadConversation])
+
+  useEffect(() => {
+    if (busy !== 'source') return
+    let polling = false
+    const poll = async () => {
+      if (polling) return
+      polling = true
+      try { setProgress(await api<Progress>('/api/status')) } catch { /* the source request reports the failure */ }
+      polling = false
     }
-    const end = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end) }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', end)
+    void poll()
+    const interval = window.setInterval(poll, 900)
+    return () => window.clearInterval(interval)
+  }, [busy])
+
+  useEffect(() => {
+    if ((busy !== 'chat' && busy !== 'image') || !activeId) { setResearchStatus(null); return }
+    let polling = false
+    const poll = async () => {
+      if (polling) return
+      polling = true
+      try { setResearchStatus(await api<{ stage: string; message: string }>(`/api/conversations/${activeId}/research-status`)) } catch { /* request completion reports errors */ }
+      polling = false
+    }
+    void poll()
+    const interval = window.setInterval(poll, 850)
+    return () => window.clearInterval(interval)
+  }, [busy, activeId])
+
+  useEffect(() => {
+    if (!busy && threadRef.current) threadRef.current.scrollTop = threadRef.current.scrollHeight
+  }, [messages.length, busy])
+
+  const startNewConversation = () => {
+    if (busy) return
+    setActiveId(null); setWorkspace(null); setDraft(''); setFile(null); setImageFiles([]); setError('')
+    setSelectedNodeId(null); setGraphSearch(''); setNodeType('all')
   }
-  const resizeStudyPanels = (event: React.PointerEvent<HTMLDivElement>, boundary: 'graph-practice' | 'practice-visual') => {
-    const startY = event.clientY
-    const startGraph = graphHeight
-    const startPractice = practiceHeight
-    const area = event.currentTarget.parentElement?.getBoundingClientRect().height || window.innerHeight
-    const move = (moveEvent: PointerEvent) => {
-      const delta = ((moveEvent.clientY - startY) / area) * 100
-      if (boundary === 'graph-practice') {
-        const nextGraph = Math.max(28, Math.min(60, startGraph + delta))
-        const nextPractice = Math.max(24, Math.min(45, startPractice - delta))
-        setGraphHeight(nextGraph); setPracticeHeight(nextPractice); setVisualHeight(Math.max(14, 100 - nextGraph - nextPractice))
+
+  const ensureConversation = async () => {
+    if (activeId) return activeId
+    const created = await api<Conversation>('/api/conversations', { method: 'POST' })
+    setConversations(current => [created, ...current])
+    setActiveId(created.id)
+    const initialWorkspace = await api<ConversationData>(`/api/conversations/${created.id}`)
+    setWorkspace(initialWorkspace)
+    return created.id
+  }
+
+  const processSource = async (kind: 'file' | 'article', selectedFile?: File, url?: string) => {
+    if (busy) return
+    setError('')
+    setBusy('source')
+    setProgress({ state: 'processing', stage: 'extracting', message: 'Starting the full learning pipeline', current: 0, total: 0, progress: 2 })
+    try {
+      const conversationId = await ensureConversation()
+      let data: Source
+      if (kind === 'file' && selectedFile) {
+        const form = new FormData()
+        form.append('file', selectedFile)
+        data = await api<Source>(`/api/conversations/${conversationId}/sources/upload`, { method: 'POST', body: form })
       } else {
-        const nextPractice = Math.max(24, Math.min(45, startPractice + delta))
-        setPracticeHeight(nextPractice); setVisualHeight(Math.max(14, 100 - startGraph - nextPractice))
+        data = await api<Source>(`/api/conversations/${conversationId}/sources/article`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
+        })
       }
+      await refreshConversations()
+      await loadConversation(conversationId)
+      setSelectedNodeId(data.nodes[0]?.id ?? null)
+      setFile(null); setDraft(''); setLinkMode(false); setError('')
+      setImageFiles([])
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'The source could not be processed.')
+    } finally {
+      setBusy(null)
     }
-    const end = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end) }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', end)
   }
 
-  if (!started) return <main className={`home-page theme-${theme}`}>
-    <header className="home-header"><div className="brand-title"><div className="brand-icon"><Brain size={17} /></div><span>morrow</span></div><div className="home-header-actions"><label className="theme-picker"><span>Theme</span><select value={theme} onChange={e => setTheme(e.target.value)} aria-label="Choose theme"><option value="sage">Sage</option><option value="lavender">Lavender</option><option value="ocean">Ocean</option><option value="dark">Midnight</option></select><span className="theme-swatch" /></label><button className="home-avatar" onClick={() => announce('Profile menu is a demo control')}>A</button></div></header>
-    <section className="home-center"><div className="home-greeting"><div className="greeting-icon"><Sparkles size={19} /></div><div className="eyebrow">YOUR PERSONAL STUDY SPACE</div><h1>What are we learning<br />today, Alex?</h1><p>Ask a question or add your materials. We’ll figure it out together.</p></div><div className="home-composer"><textarea value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage() } }} placeholder="Ask anything, or tell me what you’re studying..." rows={2} autoFocus /><div className="home-composer-footer"><button className="home-tool" onClick={() => setShowUpload(true)}><Paperclip size={16} /> Add materials</button><button className="home-send" onClick={sendMessage} aria-label="Start study chat"><ArrowRight size={17} /></button></div></div><div className="home-suggestions"><span>TRY ASKING</span><button onClick={() => setMessage('Help me understand the water cycle')}>Explain a tricky concept</button><button onClick={() => setMessage('Quiz me on my study materials')}>Quiz me on my notes</button><button onClick={() => setShowUpload(true)}>Upload a study guide</button></div></section>
-    <div className="home-footer"><span><Sparkles size={12} /> Grounded in your study materials</span><span>Built to help you learn, not just get answers</span></div>
-    {showUpload && <UploadModal onClose={() => { setShowUpload(false); announce('Material added to this demo study space') }} />}
-    {toast && <div className="toast-note"><Check size={14} />{toast}</div>}
-  </main>
+  const sendMessage = async (event: FormEvent) => {
+    event.preventDefault()
+    if (busy) return
+    if (file) {
+      await processSource('file', file)
+      return
+    }
+    const text = draft.trim()
+    if (imageFiles.length) {
+      setError(''); setDraft(''); setBusy('image')
+      const localUrls = imageFiles.map(image => URL.createObjectURL(image))
+      try {
+        const conversationId = await ensureConversation()
+        const form = new FormData()
+        form.append('query', text)
+        imageFiles.forEach(image => form.append('images', image))
+        if (workspace) {
+          const optimistic: Message = { id: `pending-${Date.now()}`, sourceId: activeSource?.id ?? null, role: 'user', content: text || 'Analyze these image(s).', citations: [], assets: [], attachments: imageFiles.map((image, index) => ({ filename: image.name, contentType: image.type, url: localUrls[index] })), createdAt: new Date().toISOString() }
+          setWorkspace(current => current ? { ...current, messages: [...current.messages, optimistic] } : current)
+        }
+        await api(`/api/conversations/${conversationId}/chat/images`, { method: 'POST', body: form })
+        await refreshConversations()
+        await loadConversation(conversationId)
+        setImageFiles([]); setError('')
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : 'Image analysis failed.'
+        setError(detail)
+        if (activeId) await loadConversation(activeId).catch(() => undefined)
+      } finally {
+        localUrls.forEach(url => URL.revokeObjectURL(url))
+        setBusy(null)
+      }
+      return
+    }
+    if (!text) return
+    if (linkMode || /^https?:\/\//i.test(text)) {
+      await processSource('article', undefined, text)
+      return
+    }
+    setError(''); setDraft(''); setBusy('chat')
+    let conversationId = activeId
+    try { conversationId = await ensureConversation() } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'The briefing could not be created.')
+      setBusy(null); return
+    }
+    const optimistic: Message = { id: `pending-${Date.now()}`, sourceId: activeSource?.id ?? null, role: 'user', content: text, citations: [], assets: [], createdAt: new Date().toISOString() }
+    setWorkspace(current => current ? { ...current, messages: [...current.messages, optimistic] } : current)
+    try {
+      await api(`/api/conversations/${conversationId}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: text }) })
+      const refreshed = await loadConversation(conversationId)
+      setSelectedNodeId(current => current ?? refreshed.activeSource?.nodes[0]?.id ?? null)
+      await refreshConversations()
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : 'Answer generation failed.'
+      setError(detail)
+      await loadConversation(conversationId).catch(() => undefined)
+    } finally {
+      setBusy(null)
+    }
+  }
 
-  return (
-    <main className={`app-shell theme-${theme} ${chatOpen ? '' : 'chat-closed'}`} style={{ gridTemplateColumns: chatOpen ? `56px minmax(300px,${chatWidth}fr) 7px minmax(350px,${100 - chatWidth}fr)` : '56px 40px minmax(0,1fr)' }}>
-      <aside className="rail">
-        <div className="brand-mark"><Sparkles size={19} strokeWidth={2.5} /></div>
-        <button className={`rail-action ${!graphExpanded ? 'active' : ''}`} aria-label="Study chat" onClick={() => { setStarted(false); setMessage('') }}><MessageCircle size={19} /></button>
-        <button className={`rail-action ${graphExpanded ? 'active' : ''}`} aria-label="Knowledge graph" onClick={() => setGraphExpanded(true)}><Network size={19} /></button>
-        <button className="rail-action" aria-label="Study library" onClick={() => setShowUpload(true)}><BookOpen size={19} /></button>
-        <div className="rail-spacer" />
-        <button className="rail-action" aria-label="Change theme" onClick={() => setTheme(current => current === 'sage' ? 'lavender' : current === 'lavender' ? 'ocean' : current === 'ocean' ? 'dark' : 'sage')}><Settings2 size={19} /></button>
-        <div className="avatar">A</div>
-      </aside>
+  const activateSource = async (sourceId: string) => {
+    if (!activeId || busy) return
+    const data = await api<ConversationData>(`/api/conversations/${activeId}/sources/${sourceId}/activate`, { method: 'POST' })
+    setWorkspace(data); setSelectedNodeId(data.activeSource?.nodes[0]?.id ?? null)
+    setZoom(1); setPan({ x: 0, y: 0 })
+  }
 
-      {chatOpen ? <section className="chat-panel">
-        <header className="chat-header">
-          <div className="brand-title"><div className="brand-icon"><Brain size={17} /></div><span>morrow</span><span className="beta">STUDY SPACE</span></div>
-          <button className="icon-button mobile-menu" aria-label="Menu"><Menu size={18} /></button>
-          <div className="header-controls"><label className="theme-picker compact"><select value={theme} onChange={e => setTheme(e.target.value)} aria-label="Choose theme"><option value="sage">Sage</option><option value="lavender">Lavender</option><option value="ocean">Ocean</option><option value="dark">Midnight</option></select><span className="theme-swatch" /></label><button className="icon-button" aria-label="Close chat panel" onClick={() => setChatOpen(false)}><X size={16} /></button></div>
-        </header>
-        <div className="course-strip"><div className="course-icon"><DropletIcon /></div><div><div className="eyebrow">CURRENTLY LEARNING</div><button className="course-select" onClick={() => setCourseMenu(open => !open)}>{course} <ChevronDown size={14} /></button>{courseMenu && <div className="course-menu">{['Earth science','Biology','Physics'].map(subject => <button key={subject} onClick={() => { setCourse(subject); setCourseMenu(false); announce(`${subject} study space selected`) }}>{subject}</button>)}</div>}</div><span className="course-progress">3 of 8 topics</span></div>
-        <div className="conversation">
-          <div className="date-separator"><span>YOUR STUDY SESSION</span><i /></div>
-          <div className="message-row assistant-row"><div className="assistant-avatar"><Sparkles size={14} /></div><div className="message-content"><div className="message-meta">Morrow <span>·</span> just now</div><div className="bubble assistant-bubble">Hey Alex! I’ve been looking through your notes on the water cycle. You’ve got the big picture down. Want to dig into how clouds form? ☁️</div></div></div>
-          <div className="message-row user-row"><div className="message-content"><div className="message-meta">You <span>·</span> just now</div><div className="bubble user-bubble">I understand evaporation, but I’m a bit fuzzy on what happens after water vapor rises.</div></div></div>
-          <div className="message-row assistant-row"><div className="assistant-avatar"><Sparkles size={14} /></div><div className="message-content"><div className="message-meta">Morrow <span>·</span> just now</div><div className="bubble assistant-bubble">That’s a great question. As water vapor rises, it cools in the atmosphere. When it gets cool enough, it changes back into tiny liquid droplets. That process is called <button className="inline-concept" onClick={() => setActiveConcept('cond')}>condensation</button>—and millions of those droplets gather to form clouds.<br /><br />Think of a cold glass on a humid day: the water on the outside is condensation in action.</div><div className="message-source"><BookOpen size={12} /> Your notes · page 4 <span>↗</span></div></div></div>
-          {sent && <div className="message-row user-row"><div className="message-content"><div className="message-meta">You <span>·</span> now</div><div className="bubble user-bubble">{lastMessage}</div></div></div>}
-        </div>
-        <div className="chat-bottom">
-          <div className="suggestions"><button onClick={() => setActiveConcept('cond')}><Lightbulb size={13} /> Give me an analogy</button><button onClick={() => setSelectedAnswer(null)}><CircleHelp size={13} /> Quiz me on this</button></div>
-          <div className="composer"><button className="attach-button" aria-label="Attach material" onClick={() => setShowUpload(true)}><Paperclip size={17} /></button><input value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => e.key === 'Enter' && sendMessage()} placeholder="Ask anything about your materials..." /><button className="send-button" onClick={sendMessage} aria-label="Send message"><Send size={16} /></button></div>
-          <div className="composer-note"><Sparkles size={11} /> Answers grounded in your uploaded materials</div>
-        </div>
-      </section> : <button className="chat-restore" onClick={() => setChatOpen(true)}><MessageCircle size={17} /><span>Open chat</span></button>}
+  const renameConversation = async () => {
+    if (!activeId || !workspace) return
+    const title = window.prompt('Rename this briefing', workspace.title)
+    if (!title?.trim()) return
+    await api(`/api/conversations/${activeId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: title.trim() }) })
+    await loadConversation(activeId); await refreshConversations()
+  }
 
-      {chatOpen && <div className="resize-handle" onPointerDown={resizeStart} role="separator" aria-label="Resize chat and study panels" />}
+  const removeConversation = async (conversation: Conversation) => {
+    if (!window.confirm(`Delete “${conversation.title}” and its local sources? This cannot be undone.`)) return
+    await api(`/api/conversations/${conversation.id}`, { method: 'DELETE' })
+    const remaining = await refreshConversations()
+    if (activeId === conversation.id) {
+      if (remaining[0]) await loadConversation(remaining[0].id)
+      else startNewConversation()
+    }
+  }
 
-      <section className="right-workspace" style={{ gridTemplateRows: `minmax(250px,${graphHeight}fr) 7px minmax(220px,${practiceHeight}fr) 7px minmax(170px,${visualHeight}fr)` }}>
-        {!panels.graph && <button className="restore-panel" onClick={() => togglePanel('graph')}><Network size={15} /> Reopen knowledge map</button>}
-        {panels.graph && <div className={`graph-panel panel-card ${collapsed.graph ? 'collapsed-panel' : ''}`}>
-          <div className="panel-heading"><div><div className="eyebrow">YOUR KNOWLEDGE MAP</div><h2>Water cycle <span className="live-dot" /></h2></div><div className="panel-tools"><button className="small-tool" onClick={() => toggleCollapse('graph')} aria-label={collapsed.graph ? 'Expand knowledge map' : 'Collapse knowledge map'}><Minus size={15} /></button><button className="small-tool" onClick={() => togglePanel('graph')} aria-label="Close knowledge map"><X size={15} /></button></div></div>
-          {!collapsed.graph && <>
-          <div className="graph-legend"><span><i className="legend-strong" /> Confident</span><span><i className="legend-review" /> Review</span><span><i className="legend-support" /> Connected idea</span></div>
-          <div className="graph-canvas">
-            <svg className="edges" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><line x1="50" y1="43" x2="20" y2="22"/><line x1="50" y1="43" x2="80" y2="22"/><line x1="50" y1="43" x2="80" y2="70"/><line x1="50" y1="43" x2="20" y2="70"/><line x1="50" y1="43" x2="50" y2="9"/><line x1="20" y1="22" x2="50" y2="9"/><line x1="80" y1="22" x2="50" y2="9"/></svg>
-            {concepts.map(node => <button key={node.id} className={`graph-node ${node.kind} ${activeConcept === node.id ? 'selected' : ''}`} style={{ left: `${node.x}%`, top: `${node.y}%` }} onClick={() => setActiveConcept(node.id)}><span className="node-dot">{node.kind === 'weak' ? <Target size={12} /> : null}</span><span className="node-label">{node.label}</span>{node.score === 'Needs work' && <span className="node-badge">Needs work</span>}</button>)}
-            <div className="graph-caption"><Network size={12} /> 12 concepts <span>·</span> 18 connections</div>
+  const handleFile = (selected: File | undefined) => {
+    if (!selected) return
+    setError(''); setLinkMode(false); setImageFiles([]); setFile(selected)
+  }
+
+  const handleImages = (selected: File[]) => {
+    if (!selected.length) return
+    const supported = selected.filter(image => ['image/png', 'image/jpeg', 'image/webp'].includes(image.type))
+    if (!supported.length) { setError('Choose PNG, JPEG, or WebP images.'); return }
+    if (supported.length > 5) { setError('Attach up to five images at a time.'); return }
+    setFile(null); setLinkMode(false); setError('')
+    setImageFiles(current => [...current, ...supported].slice(0, 5))
+  }
+
+  const removeImage = (index: number) => setImageFiles(current => current.filter((_, itemIndex) => itemIndex !== index))
+
+  const handleResizeStart = (event: PointerEvent<HTMLDivElement>) => {
+    event.currentTarget.setPointerCapture(event.pointerId)
+    resizeRef.current = { x: event.clientX, width: chatWidth }
+    const move = (moveEvent: globalThis.PointerEvent) => {
+      if (!resizeRef.current) return
+      const delta = ((moveEvent.clientX - resizeRef.current.x) / window.innerWidth) * 100
+      setChatWidth(Math.max(32, Math.min(68, resizeRef.current.width + delta)))
+    }
+    const end = () => { resizeRef.current = null; window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end) }
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', end)
+  }
+
+  const startPan = (event: PointerEvent<SVGSVGElement>) => {
+    if ((event.target as Element).closest('[data-node]')) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    pointerRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    event.currentTarget.dataset.scaleX = String(1200 / rect.width)
+    event.currentTarget.dataset.scaleY = String(850 / rect.height)
+  }
+  const movePan = (event: PointerEvent<SVGSVGElement>) => {
+    const start = pointerRef.current
+    if (!start || start.id !== event.pointerId) return
+    setPan({ x: start.panX + (event.clientX - start.x) * Number(event.currentTarget.dataset.scaleX || 1),
+             y: start.panY + (event.clientY - start.y) * Number(event.currentTarget.dataset.scaleY || 1) })
+  }
+  const endPan = () => { pointerRef.current = null }
+
+  const deleteMessageCopy = async (text: string) => {
+    try { await navigator.clipboard.writeText(text) } catch { setError('Clipboard access is not available in this browser.') }
+  }
+
+  const handleDrop = (event: React.DragEvent<HTMLElement>) => {
+    event.preventDefault(); setDragOver(false)
+    const incoming = Array.from(event.dataTransfer.files || [])
+    const imageItems = incoming.filter(item => item.type.startsWith('image/'))
+    const documentItem = incoming.find(item => !item.type.startsWith('image/'))
+    if (imageItems.length) handleImages(imageItems)
+    else if (documentItem) handleFile(documentItem)
+  }
+
+  const isInitial = !activeId && conversations.length === 0
+
+  return <div className="app-shell" onDragOver={event => { event.preventDefault(); setDragOver(true) }} onDragLeave={event => { if (event.currentTarget === event.target) setDragOver(false) }} onDrop={handleDrop}>
+    <header className="topbar">
+      <button className="icon-button sidebar-toggle" onClick={() => setSidebarOpen(value => !value)} aria-label={sidebarOpen ? 'Hide briefing sidebar' : 'Show briefing sidebar'}>{sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</button>
+      <div className="brand-lockup"><span className="brand-symbol"><Sparkles size={16} /></span><span>MissionBriefing</span><span className="brand-divider" /><span className="brand-subtitle">Learning workspace</span></div>
+      <div className="topbar-spacer" />
+      {conversations.length > 0 && <label className="workspace-select"><span>Briefing</span><select aria-label="Switch briefing" value={activeId ?? ''} onChange={event => event.target.value ? void loadConversation(event.target.value) : startNewConversation()}><option value="">New briefing</option>{conversations.map(item => <option value={item.id} key={item.id}>{item.title}</option>)}</select><ChevronDown size={13} /></label>}
+      <span className={`connection-state ${backendOnline ? 'connected' : ''}`} title={backendOnline ? 'Pipeline connected' : 'Connecting to the local pipeline'}><i />{backendOnline ? 'Pipeline ready' : 'Connecting'}</span>
+      <label className="theme-control" title="Color theme"><span className="theme-icon">{theme === 'light' ? <Sun size={15} /> : theme === 'dark' ? <Moon size={15} /> : <Monitor size={15} />}</span><select value={theme} onChange={event => setTheme(event.target.value as Theme)} aria-label="Theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+      <div className="profile-wrap"><button className="profile-button" onClick={() => { setProfileOpen(value => !value); setSettingsOpen(false) }} aria-label="Profile and preferences"><UserRound size={16} /></button>{profileOpen && <div className="floating-menu profile-menu"><strong>Local workspace</strong><span>Personal learning space</span><button onClick={() => { setProfileOpen(false); setSettingsOpen(true) }}><Settings2 size={14} /> Preferences</button></div>}</div>
+    </header>
+
+    <div className={`app-body ${sidebarOpen && !isInitial ? '' : 'sidebar-hidden'}`}>
+      {sidebarOpen && !isInitial && <aside className="sidebar">
+        <button className="new-briefing" onClick={startNewConversation} disabled={busy !== null}><MessageSquarePlus size={16} />New briefing<span>⌘ N</span></button>
+        <label className="history-search"><Search size={14} /><input value={historySearch} onChange={event => setHistorySearch(event.target.value)} placeholder="Search briefings" /></label>
+        <div className="side-section-label">RECENT BRIEFINGS</div>
+        <div className="conversation-list">{filteredConversations.map(item => <div className={`conversation-item ${activeId === item.id ? 'active' : ''}`} key={item.id}>
+          <button className="conversation-select" onClick={() => void loadConversation(item.id)} disabled={busy !== null}><BookOpen size={15} /><span><strong>{item.title}</strong><small>{item.lastMessage || `${item.sourceCount} source${item.sourceCount === 1 ? '' : 's'}`}</small></span></button>
+          <button className="conversation-delete" onClick={() => void removeConversation(item)} title="Delete briefing" aria-label={`Delete ${item.title}`}><Trash2 size={13} /></button>
+        </div>)}{filteredConversations.length === 0 && <p className="sidebar-empty">No matching briefings</p>}</div>
+        {workspace && <div className="source-library"><div className="side-section-label">SOURCES <button onClick={() => fileInputRef.current?.click()} title="Add a source"><Plus size={14} /></button></div>
+          {workspace.sources.map(source => <button className={`source-row ${source.id === workspace.activeSourceId ? 'selected' : ''}`} key={source.id} onClick={() => void activateSource(source.id)} disabled={busy !== null}><span className="source-type-icon">{source.format === 'PPTX' ? <Presentation size={14} /> : source.format === 'XLSX' ? <FileSpreadsheet size={14} /> : <FileText size={14} />}</span><span><strong>{source.name}</strong><small>{source.format} · {source.counts.nodes} concepts</small></span></button>)}
+        </div>}
+        <div className="sidebar-footer"><span className={backendOnline ? 'ready-dot' : ''} />{backendOnline ? 'Your sources stay in this workspace' : 'Local pipeline offline'}</div>
+      </aside>}
+
+      <main className="main-content">
+        {busy === 'source' ? <ProcessingWorkspace progress={progress} sourceName={file?.name ?? draft.trim()} /> : workspace ? <>
+          <div className="workspace-heading"><div><div className="workspace-kicker">ACTIVE BRIEFING</div><h1>{workspace.title}</h1></div><div className="heading-source">{activeSource ? <><Folder size={14} /><span>{activeSource.name}</span><span className="source-count-chip">{activeSource.counts.nodes} concepts</span></> : <><Sparkles size={14} /><span>Web research ready · add a source to build a graph</span></>}<button onClick={renameConversation} title="Rename briefing"><Settings2 size={14} /></button></div></div>
+          <div className={`learning-panels ${chatCollapsed ? 'chat-is-collapsed' : ''} ${graphCollapsed ? 'graph-is-collapsed' : ''}`} style={{ gridTemplateColumns: chatCollapsed ? '42px 8px minmax(0,1fr)' : graphCollapsed ? 'minmax(0,1fr) 8px 42px' : `${chatWidth}% 8px minmax(0,1fr)` }}>
+            {chatCollapsed ? <button className="collapsed-panel-button" onClick={() => setChatCollapsed(false)} title="Open conversation panel"><PanelLeftOpen size={16} /><span>Chat</span></button> : <ConversationPanel messages={messages} source={activeSource} busy={busy === 'chat' || busy === 'image'} researchStatus={researchStatus} onCopy={deleteMessageCopy} onAsset={setSelectedAsset} onCitationError={setError} composer={<Composer draft={draft} setDraft={setDraft} linkMode={linkMode} setLinkMode={setLinkMode} file={file} setFile={setFile} imageFiles={imageFiles} setImages={setImageFiles} onAddImages={handleImages} onRemoveImage={removeImage} imageInputRef={imageInputRef} busy={busy !== null} onSubmit={sendMessage} fileInputRef={fileInputRef} error={error} onClearError={() => setError('')} /> } onCollapse={() => setChatCollapsed(true)} />}
+            <div className="panel-resizer" role="separator" aria-label="Resize chat and graph panels" onPointerDown={handleResizeStart} />
+            {graphCollapsed ? <button className="collapsed-panel-button right-collapsed" onClick={() => setGraphCollapsed(false)} title="Open graph panel"><PanelRightOpen size={16} /><span>Graph</span></button> : <GraphPanel source={activeSource} nodes={positionedNodes} relations={graphRelations} visibleNodes={visibleNodes} visibleRelations={visibleRelations} nodeTypes={nodeTypes} selectedNode={selectedNode} selectedRelations={selectedNodeRelations} selectedNodeId={selectedNodeId} onSelectNode={setSelectedNodeId} search={graphSearch} setSearch={setGraphSearch} nodeType={nodeType} setNodeType={setNodeType} zoom={zoom} setZoom={setZoom} pan={pan} onPanStart={startPan} onPanMove={movePan} onPanEnd={endPan} onFit={() => { setZoom(1); setPan({ x: 0, y: 0 }) }} onCollapse={() => setGraphCollapsed(true)} onCitationError={setError} />}
           </div>
-          <button className="graph-footer" onClick={() => setGraphExpanded(true)}>Explore full knowledge map <ArrowRight size={14} /></button>
-          </>}
-        </div>}
-        <div className="panel-row-handle" onPointerDown={e => resizeStudyPanels(e, 'graph-practice')} role="separator" aria-label="Resize knowledge map and quiz panels" />
+          <AssetStrip assets={assets} open={assetStripOpen} onToggle={() => setAssetStripOpen(value => !value)} onSelect={setSelectedAsset} source={activeSource} />
+        </> : <WelcomeWorkspace isInitial={isInitial} file={file} setFile={setFile} imageFiles={imageFiles} setImages={setImageFiles} onAddImages={handleImages} onRemoveImage={removeImage} imageInputRef={imageInputRef} draft={draft} setDraft={setDraft} linkMode={linkMode} setLinkMode={setLinkMode} busy={busy !== null} onSubmit={sendMessage} fileInputRef={fileInputRef} error={error} onClearError={() => setError('')} />}
+      </main>
+    </div>
 
-        {!panels.practice && <button className="restore-panel" onClick={() => togglePanel('practice')}><CircleHelp size={15} /> Reopen practice</button>}
-        {panels.practice && <div className={`practice-panel panel-card ${collapsed.practice ? 'collapsed-panel' : ''}`}>
-          <div className="panel-heading practice-heading"><div><div className="eyebrow">A QUICK CHECK-IN</div><h2>Let’s make it stick <span className="sparkle-yellow">✳</span></h2></div><div className="panel-tools"><span className="question-count">01 <i>/</i> 03</span><button className="small-tool" onClick={() => toggleCollapse('practice')} aria-label="Collapse practice"><Minus size={15} /></button><button className="small-tool" onClick={() => togglePanel('practice')} aria-label="Close practice"><X size={15} /></button></div></div>
-          {!collapsed.practice && <>
-          <div className="quiz-prompt"><span className="quiz-tag"><Activity size={12} /> CONDENSATION</span><p>What causes water vapor to condense into tiny droplets?</p></div>
-          <div className="answer-list">{['The air around it gets warmer','The water vapor cools down','The droplets become heavier'].map((answer, i) => <button key={answer} className={`answer-option ${selectedAnswer === i ? (i === 1 ? 'correct' : 'incorrect') : ''}`} onClick={() => setSelectedAnswer(i)}><span className="answer-letter">{String.fromCharCode(65 + i)}</span>{answer}{selectedAnswer === i && i === 1 && <Check className="answer-check" size={16} />}</button>)}</div>
-          {selectedAnswer !== null && <div className={`feedback ${selectedAnswer === 1 ? 'good' : 'try-again'}`}>{selectedAnswer === 1 ? 'Exactly! Cooling causes vapor to condense into droplets.' : 'Not quite—think about what happens to warm, moist air as it rises.'}</div>}
-          <div className="practice-foot"><span><Clock3 size={13} /> About 1 min</span><button onClick={() => setSelectedAnswer(null)}>Skip for now <ArrowRight size={13} /></button></div>
-          </>}
-        </div>}
-        <div className="panel-row-handle" onPointerDown={e => resizeStudyPanels(e, 'practice-visual')} role="separator" aria-label="Resize quiz and concept visual panels" />
-
-        {!panels.visual && <button className="restore-panel" onClick={() => togglePanel('visual')}><Image size={15} /> Reopen concept visual</button>}
-        {panels.visual && <div className={`visual-panel panel-card ${collapsed.visual ? 'collapsed-panel' : ''}`}>
-          <div className="visual-title"><div className="visual-icon"><Image size={15} /></div><div><div className="eyebrow">A VISUAL WAY TO SEE IT</div><strong>Cloud formation, step by step</strong></div><div className="panel-tools"><button className="small-tool" onClick={() => toggleCollapse('visual')} aria-label="Collapse visual"><Minus size={15} /></button><button className="small-tool" onClick={() => togglePanel('visual')} aria-label="Close visual"><X size={15} /></button></div></div>
-          {!collapsed.visual && <>
-          <div className="visual-content"><div className="diagram"><div className="sun">☀</div><div className="rising-lines">↑ &nbsp; ↑ &nbsp; ↑</div><div className="cloud">☁</div><div className="raindrops">· &nbsp; · &nbsp; ·</div><div className="water-line" /><span className="label-vapor">WATER VAPOR</span><span className="label-cloud">COOLING AIR</span><span className="label-rain">DROPLETS FORM</span></div><div className="visual-source"><div className="source-site">USGS</div><div><strong>How clouds form</strong><span>Water Science School · Diagram</span></div><ArrowRight size={15} /></div></div>
-          <div className="visual-disclaimer"><Sparkles size={11} /> Matched to your notes on condensation</div>
-          </>}
-        </div>}
-      </section>
-      {showUpload && <UploadModal onClose={() => { setShowUpload(false); announce('Material added to this demo study space') }} />}
-      {graphExpanded && <div className="modal-backdrop" onClick={() => setGraphExpanded(false)}><div className="graph-modal" onClick={e => e.stopPropagation()}><div className="graph-modal-head"><div><div className="eyebrow">YOUR KNOWLEDGE MAP</div><h2>Water cycle</h2></div><button className="modal-close" onClick={() => setGraphExpanded(false)}><X size={17} /></button></div><div className="graph-modal-body"><p>Explore how the ideas in your study material connect. Select a concept to see its confidence level.</p><div className="concept-list">{concepts.map(node => <button key={node.id} onClick={() => { setActiveConcept(node.id); setGraphExpanded(false) }}><span className={`concept-status ${node.kind}`} /> <strong>{node.label}</strong><span>{node.score}</span><ArrowRight size={14} /></button>)}</div></div></div></div>}
-      {toast && <div className="toast-note"><Check size={14} />{toast}</div>}
-    </main>
-  )
+    {dragOver && <div className="drop-overlay"><div><Upload size={28} /><strong>Drop material or images here</strong><span>Documents, article files, or PNG, JPEG, and WebP images</span></div></div>}
+    {selectedAsset && <AssetPreview asset={selectedAsset} source={activeSource} onClose={() => setSelectedAsset(null)} />}
+    {settingsOpen && <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}><section className="settings-modal" onClick={event => event.stopPropagation()}><button className="modal-close" onClick={() => setSettingsOpen(false)} aria-label="Close settings"><X size={16} /></button><div className="eyebrow">PREFERENCES</div><h2>Workspace settings</h2><p>Your color preference is saved on this device.</p><label className="settings-theme">Appearance<select value={theme} onChange={event => setTheme(event.target.value as Theme)}><option value="system">Use system setting</option><option value="light">Light</option><option value="dark">Dark</option></select></label></section></div>}
+  </div>
 }
 
-function UploadModal({ onClose }: { onClose: () => void }) {
-  const [fileName, setFileName] = useState('')
-  return <div className="modal-backdrop" onClick={onClose}><div className="upload-modal" onClick={e => e.stopPropagation()}><button className="modal-close" onClick={onClose}><X size={17} /></button><div className="upload-symbol"><Upload size={21} /></div><h2>Add your study materials</h2><p>Upload notes, textbook pages, slides, or a photo of handwritten work. Morrow will map the concepts and connect them to your study space.</p><label className="dropzone"><Plus size={18} /><span><strong>{fileName || 'Choose a file'}</strong>{!fileName && ' or drop it here'}</span><small>PDF, DOCX, PPTX, JPG or PNG · up to 20 MB</small><input type="file" accept=".pdf,.docx,.pptx,.jpg,.jpeg,.png" onChange={e => setFileName(e.target.files?.[0]?.name || '')} hidden /></label>{fileName && <button className="upload-confirm" onClick={onClose}>Add to study space <ArrowRight size={14} /></button>}<div className="privacy-note"><FileText size={13} /> Your materials stay private to your study space</div></div></div>
+function Composer(props: { draft: string; setDraft: (value: string) => void; linkMode: boolean; setLinkMode: (value: boolean) => void; file: File | null; setFile: (value: File | null) => void; imageFiles: File[]; setImages: (files: File[]) => void; onAddImages: (files: File[]) => void; onRemoveImage: (index: number) => void; imageInputRef: React.RefObject<HTMLInputElement | null>; busy: boolean; onSubmit: (event: FormEvent) => void; fileInputRef: React.RefObject<HTMLInputElement | null>; error: string; onClearError: () => void }) {
+  const { draft, setDraft, linkMode, setLinkMode, file, setFile, imageFiles, setImages, onAddImages, onRemoveImage, imageInputRef, busy, onSubmit, fileInputRef, error, onClearError } = props
+  const articleMode = linkMode || /^https?:\/\//i.test(draft.trim())
+  const imagePreviews = useMemo(() => imageFiles.map(image => ({ image, url: URL.createObjectURL(image) })), [imageFiles])
+  useEffect(() => () => imagePreviews.forEach(preview => URL.revokeObjectURL(preview.url)), [imagePreviews])
+  const handleDrop = (event: React.DragEvent<HTMLFormElement>) => {
+    event.preventDefault(); event.stopPropagation()
+    const incoming = Array.from(event.dataTransfer.files || [])
+    const pastedImages = incoming.filter(item => item.type.startsWith('image/'))
+    if (pastedImages.length) { setFile(null); setLinkMode(false); onAddImages(pastedImages); onClearError() }
+    else if (incoming[0]) { setFile(incoming[0]); setImages([]); setLinkMode(false); onClearError() }
+  }
+  const handlePaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedImages = Array.from(event.clipboardData.items).map(item => item.getAsFile()).filter((image): image is File => !!image && image.type.startsWith('image/'))
+    if (pastedImages.length) { event.preventDefault(); setFile(null); onAddImages(pastedImages); onClearError() }
+  }
+  return <form className="message-composer" onSubmit={onSubmit} onDragOver={event => event.preventDefault()} onDrop={handleDrop}>
+    {file && <div className="file-preview"><FileGlyph filename={file.name} /><span><strong>{file.name}</strong><small>{formatSize(file.size)} · ready to process</small></span><button type="button" onClick={() => setFile(null)} aria-label="Remove attachment"><X size={14} /></button></div>}
+    {!!imagePreviews.length && <div className="image-attachment-list">{imagePreviews.map(({ image, url }, index) => <div className="image-attachment" key={`${image.name}-${index}`}><img src={url} alt={`Image attachment ${index + 1}: ${image.name}`} /><span>{image.name}</span><button type="button" onClick={() => onRemoveImage(index)} aria-label={`Remove ${image.name}`}><X size={12} /></button></div>)}</div>}
+    {linkMode && <div className="link-mode-label"><Link2 size={14} /><span>Paste a public article URL in the message field</span><button type="button" onClick={() => setLinkMode(false)} aria-label="Exit article link mode"><X size={13} /></button></div>}
+    <textarea aria-label={linkMode ? 'Article URL' : 'Message'} value={draft} onChange={event => setDraft(event.target.value)} onPaste={handlePaste} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} rows={2} disabled={busy} placeholder={linkMode ? 'https://example.com/article' : imageFiles.length ? 'Ask about these images or leave blank to analyze…' : 'Ask a question, add a source, or explore an idea…'} />
+    {error && <div className="inline-error" role="alert">{error}</div>}
+    <div className="composer-toolbar"><div className="composer-actions">
+      <input ref={fileInputRef} type="file" className="hidden-input" accept={acceptedTypes} onChange={event => { setFile(event.target.files?.[0] ?? null); setImages([]); event.currentTarget.value = ''; setLinkMode(false); onClearError() }} />
+      <input ref={imageInputRef} type="file" className="hidden-input" accept="image/png,image/jpeg,image/webp" multiple onChange={event => { onAddImages(Array.from(event.target.files || [])); event.currentTarget.value = '' }} />
+      <button type="button" className="composer-tool" onClick={() => fileInputRef.current?.click()} disabled={busy}><Paperclip size={15} /><span>Attach</span></button>
+      <button type="button" className="composer-tool" onClick={() => imageInputRef.current?.click()} disabled={busy}><ImageIcon size={15} /><span>Images</span></button>
+      <button type="button" className={`composer-tool ${linkMode ? 'chosen' : ''}`} onClick={() => { setLinkMode(!linkMode); setFile(null); setImages([]); onClearError() }} disabled={busy}><Link2 size={15} /><span>Web link</span></button>
+    </div><button type="submit" className="composer-send" disabled={busy || (!draft.trim() && !file && !imageFiles.length)} aria-label={file || articleMode ? 'Process source' : imageFiles.length ? 'Analyze images' : 'Send message'}>{busy ? <LoaderCircle size={16} className="spinner" /> : <ArrowUp size={17} />}</button></div>
+    <div className="composer-footnote">Documents · article URLs · paste, drop, or attach up to five images</div>
+  </form>
 }
 
-function DropletIcon() { return <span className="droplet-icon">◕</span> }
+function WelcomeWorkspace(props: { isInitial: boolean; file: File | null; setFile: (value: File | null) => void; imageFiles: File[]; setImages: (files: File[]) => void; onAddImages: (files: File[]) => void; onRemoveImage: (index: number) => void; imageInputRef: React.RefObject<HTMLInputElement | null>; draft: string; setDraft: (value: string) => void; linkMode: boolean; setLinkMode: (value: boolean) => void; busy: boolean; onSubmit: (event: FormEvent) => void; fileInputRef: React.RefObject<HTMLInputElement | null>; error: string; onClearError: () => void }) {
+  return <section className="welcome-workspace"><div className="welcome-copy"><span className="welcome-emblem"><Sparkles size={20} /></span><div className="eyebrow">MISSIONBRIEFING</div><h1>{props.isInitial ? 'Start with what you want to learn.' : 'Add a source to this briefing.'}</h1><p>Bring your own material. We’ll map its ideas, show how they connect, and help you study the source.</p></div><Composer {...props} /><div className="welcome-support">Drop a file here or attach one · Your sources stay in your local workspace</div></section>
+}
+
+function ProcessingWorkspace({ progress, sourceName }: { progress: Progress | null; sourceName: string }) {
+  const steps = [
+    { id: 'extracting', label: 'Extracting text and structure' },
+    { id: 'images', label: 'Discovering visual material' },
+    { id: 'nodes', label: 'Generating concepts' },
+    { id: 'relationships', label: 'Mapping relationships and citations' },
+    { id: 'graph', label: 'Constructing and refining the graph' },
+  ]
+  const stageIndex = steps.findIndex(step => step.id === progress?.stage)
+  return <section className="processing-workspace"><div className="processing-card"><div className="processing-orbit"><span /><i /><b /></div><div className="eyebrow">BUILDING YOUR BRIEFING</div><h1>{sourceName || 'Processing your source'}</h1><p className="processing-message">{progress?.message || 'Preparing extraction…'}</p><div className="processing-meter"><span style={{ width: `${progress?.progress ?? 3}%` }} /><strong>{progress?.progress ?? 3}%</strong></div><ol className="processing-steps">{steps.map((step, index) => <li key={step.id} className={index < stageIndex ? 'done' : index === stageIndex ? 'active' : ''}><span className="step-state">{index < stageIndex ? <Check size={12} /> : index === stageIndex ? <LoaderCircle size={12} className="spinner" /> : <i />}</span><span>{step.label}</span></li>)}</ol><small>Large documents can take a few minutes. You can follow each stage here.</small></div></section>
+}
+
+function ConversationPanel(props: { messages: Message[]; source: Source | null; busy: boolean; researchStatus: { stage: string; message: string } | null; onCopy: (text: string) => void; onAsset: (asset: Asset) => void; onCitationError: (message: string) => void; composer: React.ReactNode; onCollapse: () => void }) {
+  const { messages, source, busy, researchStatus, onCopy, onAsset, composer, onCollapse } = props
+  const citationHref = (citation: Citation) => {
+    const citedSource = citation.sourceId || source?.id
+    if (!citedSource) return '#'
+    if (source?.id === citedSource && source.source.startsWith('http')) return source.source
+    const page = citation.location.page ? `#page=${citation.location.page}` : ''
+    return `/api/sources/${citedSource}/original${page}`
+  }
+  return <section className="chat-panel"><header className="panel-topline"><div><div className="eyebrow">CONVERSATION</div><h2>Learn from this source</h2></div><button className="icon-button" onClick={onCollapse} title="Collapse chat panel"><PanelLeftClose size={15} /></button></header>
+    {busy && <div className="research-running"><LoaderCircle size={13} className="spinner" /><span>{researchStatus?.message || 'Preparing your research…'}</span></div>}
+    <div className="message-thread">{messages.map(message => <article className={`chat-message ${message.role}`} key={message.id}>
+      {message.role === 'assistant' && <span className="assistant-mark"><Sparkles size={13} /></span>}
+      <div className="message-content"><div className="message-meta"><strong>{message.role === 'user' ? 'You' : 'MissionBriefing'}</strong><time>{shortTime(message.createdAt)}</time>{message.role === 'assistant' && <button className="copy-button" onClick={() => onCopy(message.content)} title="Copy answer"><Copy size={12} /></button>}</div><div className="message-body-text"><MarkdownContent content={message.content} /></div>
+        {!!message.attachments?.length && <div className="message-attachments">{message.attachments.map((attachment, index) => <a key={`${attachment.storedName || attachment.filename}-${index}`} href={attachment.url} target="_blank" rel="noreferrer" title={attachment.filename}><img src={attachment.url} alt={attachment.filename} /><span>{attachment.filename}</span></a>)}</div>}
+        {!!message.analysisSummary && <details className="analysis-summary"><summary><ImageIcon size={12} />Image analysis findings</summary><p>{message.analysisSummary}</p></details>}
+        {!!message.activities?.length && <div className="activity-badges">{message.activities.map(activity => <span className={`activity-badge ${activity}`} key={activity}><i />{activity === 'web' ? 'Web research' : activity === 'image' ? 'Image analysis' : 'Corpus retrieval'}</span>)}</div>}
+        {!!message.citations.length && <div className="citation-list">{message.citations.map((citation, index) => <a className="citation-chip" href={citationHref(citation)} target="_blank" rel="noreferrer" key={`${citation.nodeId}-${index}`} title={citation.evidence}><span>{index + 1}</span><strong>{citation.nodeName}</strong><small>{formatLocation(citation.location)}</small><ExternalLink size={11} /></a>)}</div>}
+        {!!message.assets.length && <div className="answer-assets">{message.assets.map(asset => <button key={asset.filename} onClick={() => onAsset(asset)} title={`${asset.alt_text || asset.filename} · ${formatLocation(asset.source_location)}`}><img src={asset.url} alt={asset.alt_text || asset.filename} /><span>{formatLocation(asset.source_location)}</span></button>)}</div>}
+        {!!message.webSources?.length && <div className="web-source-list"><span className="web-source-label">WEB SOURCES</span>{message.webSources.map((source, index) => <a className="web-source-card" key={`${source.id}-${index}`} href={source.url} target="_blank" rel="noopener noreferrer nofollow"><strong>{source.title}</strong><ExternalLink size={11} /><small>{[source.publisher, source.published].filter(Boolean).join(' · ')}</small>{source.snippet && <span>{source.snippet}</span>}</a>)}</div>}
+      </div>
+    </article>)}</div>
+    <div className="composer-dock">{composer}</div>
+  </section>
+}
+
+function GraphPanel(props: {
+  source: Source | null; nodes: PositionedNode[]; relations: GraphRelation[]; visibleNodes: PositionedNode[]; visibleRelations: GraphRelation[]; nodeTypes: string[]; selectedNode?: PositionedNode;
+  selectedRelations: GraphRelation[]; selectedNodeId: string | null; onSelectNode: (id: string) => void; search: string; setSearch: (value: string) => void; nodeType: string; setNodeType: (value: string) => void;
+  zoom: number; setZoom: (value: number | ((current: number) => number)) => void; pan: { x: number; y: number }; onPanStart: (event: PointerEvent<SVGSVGElement>) => void; onPanMove: (event: PointerEvent<SVGSVGElement>) => void; onPanEnd: () => void; onFit: () => void; onCollapse: () => void; onCitationError: (value: string) => void
+}) {
+  const [showFilters, setShowFilters] = useState(false)
+  const { source, nodes, relations, visibleNodes, visibleRelations, nodeTypes, selectedNode, selectedRelations, selectedNodeId, onSelectNode, search, setSearch, nodeType, setNodeType, zoom, setZoom, pan, onPanStart, onPanMove, onPanEnd, onFit, onCollapse } = props
+  const nodeById = useMemo(() => new Map(nodes.map(node => [node.id, node])), [nodes])
+  const handleWheel = (event: React.WheelEvent<SVGSVGElement>) => {
+    event.preventDefault()
+    setZoom(current => Math.max(.45, Math.min(2.4, current * (event.deltaY < 0 ? 1.08 : .92))))
+  }
+  return <section className="graph-panel"><header className="panel-topline graph-panel-heading"><div><div className="eyebrow">SOURCE STRUCTURE</div><h2>Knowledge graph <span className="graph-live-dot" /></h2></div><div className="graph-counts"><span>{nodes.length} nodes</span><i />{relations.length} relationships</div><button className="icon-button" onClick={onCollapse} title="Collapse graph panel"><PanelRightClose size={15} /></button></header>
+    <div className="graph-tools"><label className="graph-search"><Search size={13} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Find a concept" /></label><button className={`icon-button mini ${showFilters ? 'selected' : ''}`} onClick={() => setShowFilters(value => !value)} title="Filter concepts"><Filter size={14} /></button><button className="icon-button mini" onClick={() => setZoom(value => Math.max(.45, value - .15))} title="Zoom out"><ZoomOut size={14} /></button><button className="icon-button mini" onClick={() => setZoom(value => Math.min(2.4, value + .15))} title="Zoom in"><ZoomIn size={14} /></button><button className="icon-button mini" onClick={onFit} title="Fit graph to screen"><Maximize2 size={14} /></button></div>
+    {showFilters && <div className="graph-filter-row"><span>Concept type</span><select value={nodeType} onChange={event => setNodeType(event.target.value)}><option value="all">All types</option>{nodeTypes.map(type => <option key={type} value={type}>{type}</option>)}</select><span className="filter-result">{visibleNodes.length} shown</span></div>}
+    <div className={`graph-canvas ${!source ? 'graph-empty-canvas' : ''}`}>{source ? <svg viewBox="0 0 1200 850" onPointerDown={onPanStart} onPointerMove={onPanMove} onPointerUp={onPanEnd} onPointerCancel={onPanEnd} onWheel={handleWheel} aria-label="Interactive knowledge graph">
+      <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
+        {visibleRelations.map((relation, index) => {
+          const from = nodeById.get(relation.source), to = nodeById.get(relation.target)
+          if (!from || !to) return null
+          const related = selectedNodeId && (relation.source === selectedNodeId || relation.target === selectedNodeId)
+          const dimmed = selectedNodeId && !related
+          return <g key={`${relation.source}-${relation.target}-${index}`} className={`graph-edge ${related ? 'related' : ''} ${dimmed ? 'dimmed' : ''}`}><line x1={from.x} y1={from.y} x2={to.x} y2={to.y} /><title>{relation.type || 'related to'}</title></g>
+        })}
+        {visibleNodes.map(node => {
+          const queryMatch = !search || node.name.toLowerCase().includes(search.toLowerCase())
+          const selected = selectedNodeId === node.id
+          return <g key={node.id} data-node="true" className={`graph-node ${selected ? 'selected' : ''} ${!queryMatch ? 'search-dimmed' : ''}`} role="button" tabIndex={0} aria-label={`${node.name}, ${node.degree} connections`} onPointerDown={event => event.stopPropagation()} onClick={() => onSelectNode(node.id)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') onSelectNode(node.id) }}>
+            <circle cx={node.x} cy={node.y} r={selected ? 17 : Math.min(13, 7 + Math.log2(node.degree + 1) * 2.2)} fill={node.color} /><text x={node.x} y={node.y + 30} textAnchor="middle">{node.name.length > 30 ? `${node.name.slice(0, 28)}…` : node.name}</text><title>{node.name}{node.type ? ` · ${node.type}` : ''}</title>
+          </g>
+        })}
+      </g>
+    </svg> : <div className="graph-empty-state"><Network size={23} /><strong>Your graph appears when you add a source</strong><span>Web research works without a document. Attach a PDF, article, spreadsheet, or presentation to map its concepts.</span></div>}<div className="graph-hint">{source ? 'Drag to pan · Scroll to zoom · Select a node to inspect' : 'Waiting for a source'}</div></div>
+    {selectedNode && <section className="node-inspector"><div className="inspector-heading"><div><span className="node-type-tag" style={{ '--node-color': selectedNode.color } as React.CSSProperties}>{selectedNode.type || 'Concept'}</span><h3>{selectedNode.name}</h3></div><span>{selectedNode.degree} links</span></div>{selectedNode.description && <p>{selectedNode.description}</p>}{selectedNode.evidence && <blockquote>{Array.isArray(selectedNode.evidence) ? selectedNode.evidence[0] : selectedNode.evidence}</blockquote>}
+      {!!source && !!selectedNode.source_locations?.length && <div className="inspector-locations"><span>FOUND IN</span>{selectedNode.source_locations.slice(0, 4).map((location, index) => <a key={index} href={`${source.source.startsWith('http') ? source.source : `/api/sources/${source.id}/original`}${location.page ? `#page=${location.page}` : ''}`} target="_blank" rel="noreferrer">{formatLocation(location)} <ExternalLink size={10} /></a>)}</div>}
+      {!!selectedRelations.length && <div className="inspector-relations"><span>RELATIONSHIPS</span>{selectedRelations.slice(0, 4).map((relation, index) => { const otherId = relation.source === selectedNode.id ? relation.target : relation.source; const other = nodeById.get(otherId); return <button key={`${otherId}-${index}`} onClick={() => onSelectNode(otherId)}><span>{relation.type || 'related to'}</span><strong>{other?.name || 'Concept'}</strong></button> })}</div>}
+    </section>}
+  </section>
+}
+
+function AssetStrip(props: { assets: Asset[]; open: boolean; onToggle: () => void; onSelect: (asset: Asset) => void; source: Source | null }) {
+  const { assets, open, onToggle, onSelect, source } = props
+  if (!assets.length) return <section className="asset-strip no-assets"><button className="asset-strip-toggle" onClick={onToggle}><ImageIcon size={14} /><strong>Visual material</strong><span>{source ? 'No extracted images in this source' : 'Add a source to collect page visuals'}</span><ChevronDown className={open ? '' : 'rotated'} size={14} /></button></section>
+  return <section className={`asset-strip ${open ? '' : 'closed'}`}><button className="asset-strip-toggle" onClick={onToggle}><ImageIcon size={14} /><strong>Visual material</strong><span>{assets.length} image{assets.length === 1 ? '' : 's'} from {source?.name}</span><ChevronDown className={open ? '' : 'rotated'} size={14} /></button>{open && <div className="asset-rail">{assets.map((asset, index) => <button className="asset-card" key={`${asset.filename}-${index}`} onClick={() => onSelect(asset)}><span className="asset-thumb"><img src={asset.url} alt={asset.alt_text || asset.filename} loading="lazy" /></span><span className="asset-meta"><strong>{asset.alt_text || asset.filename}</strong><small>{formatLocation(asset.source_location)}</small></span></button>)}</div>}</section>
+}
+
+function AssetPreview({ asset, source, onClose }: { asset: Asset; source: Source | null; onClose: () => void }) {
+  const href = source?.source.startsWith('http') ? source.source : source ? `/api/sources/${source.id}/original${asset.source_location?.page ? `#page=${asset.source_location.page}` : ''}` : '#'
+  return <div className="modal-backdrop asset-backdrop" onClick={onClose}><section className="asset-modal" onClick={event => event.stopPropagation()}><button className="modal-close" onClick={onClose} aria-label="Close visual preview"><X size={17} /></button><div className="asset-large"><img src={asset.url} alt={asset.alt_text || asset.filename} /></div><div className="asset-modal-meta"><div><div className="eyebrow">{formatLocation(asset.source_location)}</div><h2>{asset.alt_text || asset.filename}</h2><p>{asset.source_reference || source?.name || ''}</p></div><a href={href} target="_blank" rel="noreferrer"><ExternalLink size={14} />Open source location</a></div></section></div>
+}
+
+function FileGlyph({ filename }: { filename: string }) {
+  const extension = filename.split('.').pop()?.toLowerCase()
+  if (extension === 'pptx') return <Presentation size={17} />
+  if (extension === 'xlsx') return <FileSpreadsheet size={17} />
+  return <FileText size={17} />
+}
 
 export default App
