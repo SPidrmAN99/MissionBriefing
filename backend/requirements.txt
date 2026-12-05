@@ -11,3 +11,5 @@ pyvis
 python-pptx
 openpyxl
 ddgs
+azure-identity
+azure-storage-blob

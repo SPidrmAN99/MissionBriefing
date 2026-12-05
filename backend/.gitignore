@@ -4,6 +4,7 @@
 __pycache__/
 uploads/
 output/
+data/
 logs/
 *.py[cod]
 missionbriefing.sqlite3*
