@@ -146,6 +146,7 @@ function App() {
   const [workspace, setWorkspace] = useState<ConversationData | null>(null)
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('missionbriefing-theme') as Theme) || 'system')
   const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [historyRequested, setHistoryRequested] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
   const [historySearch, setHistorySearch] = useState('')
@@ -458,8 +459,8 @@ function App() {
 
   return <div className="app-shell" onDragOver={event => { event.preventDefault(); setDragOver(true) }} onDragLeave={event => { if (event.currentTarget === event.target) setDragOver(false) }} onDrop={handleDrop}>
     <header className="topbar">
-      <button className="icon-button sidebar-toggle" onClick={() => setSidebarOpen(value => !value)} aria-label={sidebarOpen ? 'Hide briefing sidebar' : 'Show briefing sidebar'}>{sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</button>
-      <div className="brand-lockup"><span className="brand-symbol"><Sparkles size={16} /></span><span>MissionBriefing</span><span className="brand-divider" /><span className="brand-subtitle">Learning workspace</span></div>
+      <button className="icon-button sidebar-toggle" onClick={() => { const visible = sidebarOpen && (!isInitial || historyRequested); setHistoryRequested(true); setSidebarOpen(!visible) }} aria-label={sidebarOpen && (!isInitial || historyRequested) ? 'Hide history and briefing sidebar' : 'Show history and briefing sidebar'} title="History and briefings">{sidebarOpen && (!isInitial || historyRequested) ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</button>
+      <div className="brand-lockup"><span className="brand-symbol"><Sparkles size={16} /></span><span>MissionBriefing</span><span className="brand-divider" /><span className="brand-beta" role="note"><span aria-hidden="true">⚠</span> Beta version · Subscription tools coming soon</span></div>
       <div className="topbar-spacer" />
       {conversations.length > 0 && <label className="workspace-select"><span>Briefing</span><select aria-label="Switch briefing" value={activeId ?? ''} onChange={event => event.target.value ? void loadConversation(event.target.value) : startNewConversation()}><option value="">New briefing</option>{conversations.map(item => <option value={item.id} key={item.id}>{item.title}</option>)}</select><ChevronDown size={13} /></label>}
       <span className={`connection-state ${backendOnline ? 'connected' : ''}`} title={backendOnline ? 'Pipeline connected' : 'Connecting to the local pipeline'}><i />{backendOnline ? 'Pipeline ready' : 'Connecting'}</span>
@@ -467,15 +468,15 @@ function App() {
       <div className="profile-wrap"><button className="profile-button" onClick={() => { setProfileOpen(value => !value); setSettingsOpen(false) }} aria-label="Profile and preferences"><UserRound size={16} /></button>{profileOpen && <div className="floating-menu profile-menu"><strong>Local workspace</strong><span>Personal learning space</span><button onClick={() => { setProfileOpen(false); setSettingsOpen(true) }}><Settings2 size={14} /> Preferences</button></div>}</div>
     </header>
 
-    <div className={`app-body ${sidebarOpen && !isInitial ? '' : 'sidebar-hidden'}`}>
-      {sidebarOpen && !isInitial && <aside className="sidebar">
+    <div className={`app-body ${sidebarOpen && (!isInitial || historyRequested) ? '' : 'sidebar-hidden'}`}>
+      {sidebarOpen && (!isInitial || historyRequested) && <aside className="sidebar">
         <button className="new-briefing" onClick={startNewConversation} disabled={busy !== null}><MessageSquarePlus size={16} />New briefing<span>⌘ N</span></button>
         <label className="history-search"><Search size={14} /><input value={historySearch} onChange={event => setHistorySearch(event.target.value)} placeholder="Search briefings" /></label>
         <div className="side-section-label">RECENT BRIEFINGS</div>
         <div className="conversation-list">{filteredConversations.map(item => <div className={`conversation-item ${activeId === item.id ? 'active' : ''}`} key={item.id}>
           <button className="conversation-select" onClick={() => void loadConversation(item.id)} disabled={busy !== null}><BookOpen size={15} /><span><strong>{item.title}</strong><small>{item.lastMessage || `${item.sourceCount} source${item.sourceCount === 1 ? '' : 's'}`}</small></span></button>
           <button className="conversation-delete" onClick={() => void removeConversation(item)} title="Delete briefing" aria-label={`Delete ${item.title}`}><Trash2 size={13} /></button>
-        </div>)}{filteredConversations.length === 0 && <p className="sidebar-empty">No matching briefings</p>}</div>
+        </div>)}{filteredConversations.length === 0 && <p className="sidebar-empty">{historySearch.trim() ? 'No matching briefings' : 'No saved briefings yet'}</p>}</div>
         {workspace && <div className="source-library"><div className="side-section-label">SOURCES <button onClick={() => fileInputRef.current?.click()} title="Add a source"><Plus size={14} /></button></div>
           {workspace.sources.map(source => <button className={`source-row ${source.id === workspace.activeSourceId ? 'selected' : ''}`} key={source.id} onClick={() => void activateSource(source.id)} disabled={busy !== null}><span className="source-type-icon">{source.format === 'PPTX' ? <Presentation size={14} /> : source.format === 'XLSX' ? <FileSpreadsheet size={14} /> : <FileText size={14} />}</span><span><strong>{source.name}</strong><small>{source.format} · {source.counts.nodes} concepts</small></span></button>)}
         </div>}
